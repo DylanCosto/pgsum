@@ -61,8 +61,12 @@ fn generated() -> String {
             f[4].trim_matches('.'),
             f[0],
             f[1],
-            if i % 41 == 0 { "a \"quoted\" \\ note" } else { "" },
-            if i % 37 == 0 { "False" } else { "True" },
+            if i.is_multiple_of(41) {
+                "a \"quoted\" \\ note"
+            } else {
+                ""
+            },
+            if i.is_multiple_of(37) { "False" } else { "True" },
         ));
     };
     let mut i = 0;

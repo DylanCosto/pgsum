@@ -227,6 +227,11 @@ positions to cut a large panel down to first.
   `--contribution-region` BED region.
 - Only additive scores are placed; for an XY sample, a score with hemizygous chrX terms is not placed yet.
 
+Panel sums use whole numbers: a coefficient is an integer times a power of ten, and lines that share the power
+are summed together, four lines at a time through a table of the 256 sums a sample's four genotypes can give.
+Coefficients of 2^49 or more take a 128-bit path and those of 2^100 or more arbitrary precision, so no sum is
+rounded. The expected contributions of missing panel genotypes are floating point, always added in line order.
+
 Against the reference implementation's placement (plink2 `--score`, which prints sums to 6 significant
 digits) on HG002 and HG003, 24 placed scores each: identical percentiles, term counts, constants and
 omissions; Z within 8 × 10⁻⁷; reference scores within plink2's print rounding. One sensitivity percentile
