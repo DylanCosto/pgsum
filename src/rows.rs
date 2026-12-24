@@ -65,18 +65,24 @@ impl Task {
     /// exactly: a number that does not print to the same text Python wrote (a float serde_json reads one unit in the
     /// last place off, an integer beyond 64 bits) leaves the run to Python, as non-ASCII text does.
     pub fn parse(text: &str) -> Result<Task> {
-        for token in number_tokens(text) {
-            let value: Value = serde_json::from_str(token).map_err(|e| Error::Invalid(format!("task: {e}")))?;
-            let mut printed = Vec::new();
-            write_value(&mut printed, &value)?;
-            if printed != token.as_bytes() {
-                return Err(Error::Invalid(format!(
-                    "unsupported: task number {token} does not read back exactly"
-                )));
-            }
-        }
+        numbers_read_back(text)?;
         serde_json::from_str(text).map_err(|e| Error::Invalid(format!("task: {e}")))
     }
+}
+
+/// Every number of a JSON text prints to the text it was read from, or the task is unsupported.
+pub(crate) fn numbers_read_back(text: &str) -> Result<()> {
+    for token in number_tokens(text) {
+        let value: Value = serde_json::from_str(token).map_err(|e| Error::Invalid(format!("task: {e}")))?;
+        let mut printed = Vec::new();
+        write_value(&mut printed, &value)?;
+        if printed != token.as_bytes() {
+            return Err(Error::Invalid(format!(
+                "unsupported: task number {token} does not read back exactly"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The number tokens of a JSON text (outside strings).
@@ -113,7 +119,7 @@ const FLAGS: [&str; 5] = [
     "is_dominant",
     "is_recessive",
 ];
-const MAX_TARGETS: usize = 20_000;
+pub(crate) const MAX_TARGETS: usize = 20_000;
 
 fn canonical_contigs() -> Vec<String> {
     let mut v: Vec<String> = (1..=22).map(|n| format!("chr{n}")).collect();
@@ -174,7 +180,7 @@ pub fn py_float(x: f64) -> Result<String> {
 
 /// A JSON string as Python writes it with `ensure_ascii=False`: `"` `\` and control characters escaped, the rest
 /// as UTF-8. Runs without escapes are copied whole.
-fn write_str(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn write_str(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
     let bytes = s.as_bytes();
     let mut start = 0;
@@ -202,7 +208,7 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
 }
 
-fn write_value(out: &mut Vec<u8>, v: &Value) -> Result<()> {
+pub(crate) fn write_value(out: &mut Vec<u8>, v: &Value) -> Result<()> {
     match v {
         Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(true) => out.extend_from_slice(b"true"),
@@ -351,8 +357,8 @@ impl Sum {
         self.exponent = e;
     }
 
-    fn to_python_string(&self) -> String {
-        from_big(&self.coefficient, self.exponent, false).to_python_string()
+    fn to_decimal(&self) -> Decimal {
+        from_big(&self.coefficient, self.exponent, false)
     }
 }
 
@@ -599,8 +605,13 @@ impl Fasta {
         Ok(Fasta { entries, map })
     }
 
-    fn length(&self, contig: &str) -> Option<u64> {
+    pub(crate) fn length(&self, contig: &str) -> Option<u64> {
         self.entries.get(contig).map(|e| e.0)
+    }
+
+    /// The upper-case base at a 1-based position.
+    pub(crate) fn base(&self, contig: &str, pos: u64) -> Result<u8> {
+        Ok(self.fetch(contig, pos - 1, pos)?.as_bytes()[0])
     }
 
     fn fetch(&self, contig: &str, start: u64, end: u64) -> Result<String> {
@@ -710,9 +721,24 @@ fn orientation(row: &Map<String, Value>, d: &Map<String, Value>, fasta: &Fasta) 
     with(result, "resolved")
 }
 
+/// The orientation a row records: with the frequency support block of a palindromic term left unresolved.
+pub(crate) fn orientation_with_support(
+    row: &Map<String, Value>,
+    d: &Map<String, Value>,
+    fasta: &Fasta,
+    policy: &Value,
+) -> Result<Map<String, Value>> {
+    let mut o = orientation(row, d, fasta)?;
+    if o["status"] == "palindromic_orientation_unresolved" {
+        let n = o["candidates"].as_array().map_or(0, Vec::len);
+        let palindromic = d["palindromic"].as_bool().unwrap_or(false);
+        o.insert("frequency_support".into(), support(palindromic, n, policy));
+    }
+    Ok(o)
+}
+
 /// `pgs_frequency.support` with no frequency evidence installed.
-fn support(d: &Map<String, Value>, candidates: usize, policy: &Value) -> Value {
-    let palindromic = d["palindromic"].as_bool().unwrap_or(false);
+pub(crate) fn support(palindromic: bool, candidates: usize, policy: &Value) -> Value {
     let status = if candidates != 2 || !palindromic {
         "not_applicable"
     } else {
@@ -756,11 +782,7 @@ fn build_row(term: Term, ours: Value, fasta: &Fasta, task: &Task) -> Result<Map<
     if ours.get("ordinal").and_then(Value::as_u64) != Some(term.ordinal) || truthy(ours.get("pgsum_call_not_rebuilt")) {
         return invalid!("PGS term {}: pgsum row differs from the term", term.ordinal);
     }
-    let mut o = orientation(&term.raw, d, fasta)?;
-    if o["status"] == "palindromic_orientation_unresolved" {
-        let n = o["candidates"].as_array().map_or(0, Vec::len);
-        o.insert("frequency_support".into(), support(d, n, &task.frequency_policy));
-    }
+    let o = orientation_with_support(&term.raw, d, fasta, &task.frequency_policy)?;
     let take = |ours: &mut Map<String, Value>, key: &str| ours.remove(key).unwrap_or(Value::Null);
     let status = take(&mut ours, "status");
     let call = take(&mut ours, "call");
@@ -883,22 +905,27 @@ impl Reducer {
     }
 
     fn delta_json(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(format!("{{\"count\":{},\"states\":{{", self.count).as_bytes());
-        for (i, (state, n)) in self.states.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            write_str(&mut out, state);
-            out.extend_from_slice(format!(":{n}").as_bytes());
-        }
-        out.extend_from_slice(b"},\"sum\":");
-        write_str(&mut out, &self.sum.to_python_string());
-        out.extend_from_slice(
-            b",\"frequency_supported_terms\":0,\"author_supported_terms\":0,\"author_sequence_supported_terms\":0}",
-        );
-        out
+        delta_json(self.count, &self.states, &self.sum.to_decimal())
     }
+}
+
+/// A batch's checkpoint contribution as JSON, with the states in the order given.
+pub(crate) fn delta_json(count: u64, states: &[(impl AsRef<str>, u64)], sum: &Decimal) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("{{\"count\":{count},\"states\":{{").as_bytes());
+    for (i, (state, n)) in states.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_str(&mut out, state.as_ref());
+        out.extend_from_slice(format!(":{n}").as_bytes());
+    }
+    out.extend_from_slice(b"},\"sum\":");
+    write_str(&mut out, &sum.to_python_string());
+    out.extend_from_slice(
+        b",\"frequency_supported_terms\":0,\"author_supported_terms\":0,\"author_sequence_supported_terms\":0}",
+    );
+    out
 }
 
 /// The catalog pack's terms (`PgsPack.terms`): pages of `term_page` rows after an ordinal, each page's source lines
@@ -910,15 +937,22 @@ struct Catalog {
     digest_prefix: Vec<u8>,
 }
 
+/// A page of terms after an ordinal, with the copies of a repeated source line.
+pub(crate) const TERMS_SQL: &str = "SELECT t.ordinal,t.raw_line,d.copies FROM terms t LEFT JOIN duplicates d \
+                                    USING(raw_line) WHERE ordinal>? ORDER BY ordinal LIMIT ?";
+
+/// The term store of a catalog pack directory, opened as a file that does not change.
+pub(crate) fn database_uri(catalog: &Path) -> String {
+    format!("file:{}?mode=ro&immutable=1", catalog.join("score.sqlite").display())
+}
+
 fn sql_error(e: rusqlite::Error) -> Error {
     Error::Invalid(e.to_string())
 }
 
 impl Catalog {
     fn page(&self, after: u64, limit: usize, page_bytes: usize) -> Result<Vec<(u64, String, Option<i64>)>> {
-        let sql = "SELECT t.ordinal,t.raw_line,d.copies FROM terms t LEFT JOIN duplicates d USING(raw_line) \
-                   WHERE ordinal>? ORDER BY ordinal LIMIT ?";
-        let mut stmt = self.db.prepare_cached(sql).map_err(sql_error)?;
+        let mut stmt = self.db.prepare_cached(TERMS_SQL).map_err(sql_error)?;
         let mut rows = stmt.query((after as i64, limit as i64)).map_err(sql_error)?;
         let mut out = Vec::new();
         let mut size = 0usize;
@@ -961,6 +995,21 @@ impl Catalog {
             source_row_sha256: sha256_text(&doc),
         })
     }
+}
+
+/// A batch's source descriptor.
+pub(crate) fn source_query(static_fields: &Map<String, Value>, targets: String, records: String) -> Value {
+    let mut q = Map::new();
+    q.insert("schema_version".into(), "genomeos-wgs-module-source-pgsum-v1".into());
+    for (k, v) in static_fields {
+        q.insert(k.clone(), v.clone());
+    }
+    q.insert("targets_sha256".into(), targets.into());
+    q.insert("source_records_sha256".into(), records.into());
+    for key in ["absence_is_reference", "clinical_use", "callability_authority"] {
+        q.insert(key.into(), false.into());
+    }
+    Value::Object(q)
 }
 
 /// `_targets(sorted(targets))` digested: canonical contig order, then position.
@@ -1007,7 +1056,7 @@ pub fn build(
         .map(|c| c.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let db_path = catalog_dir.join("score.sqlite");
-    let uri = format!("file:{}?mode=ro&immutable=1", db_path.display());
+    let uri = database_uri(catalog_dir);
     let db = rusqlite::Connection::open_with_flags(
         uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -1149,20 +1198,11 @@ fn batches(
                         h.update(r.as_bytes());
                         h.update(b"\n");
                     }
-                    let mut q = Map::new();
-                    q.insert("schema_version".into(), "genomeos-wgs-module-source-pgsum-v1".into());
-                    for (k, v) in &task.static_fields {
-                        q.insert(k.clone(), v.clone());
-                    }
-                    q.insert("targets_sha256".into(), targets_sha256(&targets, &contigs)?.into());
-                    q.insert(
-                        "source_records_sha256".into(),
-                        format!("sha256:{}", hex(&h.finalize())).into(),
-                    );
-                    q.insert("absence_is_reference".into(), false.into());
-                    q.insert("clinical_use".into(), false.into());
-                    q.insert("callability_authority".into(), false.into());
-                    Value::Object(q)
+                    source_query(
+                        &task.static_fields,
+                        targets_sha256(&targets, &contigs)?,
+                        format!("sha256:{}", hex(&h.finalize())),
+                    )
                 };
                 let mut value = task.identity.clone();
                 value.insert("inputs_sha256".into(), task.inputs_sha256.clone().into());
@@ -1284,11 +1324,11 @@ mod tests {
         assert_eq!(plus(&d("1E+2"), &d("1")).to_python_string(), "101");
         assert!(compare(&d("2.0"), &d("2")).is_eq());
         let mut s = Sum::new();
-        assert_eq!(s.to_python_string(), "0");
+        assert_eq!(s.to_decimal().to_python_string(), "0");
         for t in ["-0.00", "0.25", "-0.5", "1E+2"] {
             s.add(&d(t));
         }
-        assert_eq!(s.to_python_string(), "99.75");
+        assert_eq!(s.to_decimal().to_python_string(), "99.75");
     }
 
     fn row(pairs: &[(&str, &str)]) -> Map<String, Value> {

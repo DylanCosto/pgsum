@@ -277,18 +277,23 @@ enum Command {
     /// `evidence` rows merged with the terms of a GenomeOS catalog pack. One JSON line per batch on stdout. A
     /// source line GenomeOS's text rules may read differently (non-ASCII) exits with status 3.
     Rows {
-        pack: PathBuf,
+        #[arg(required_unless_present = "runs", conflicts_with = "runs")]
+        pack: Option<PathBuf>,
         #[arg(long)]
         genotypes: PathBuf,
         /// GRCh38 reference FASTA (with `.fai`).
         #[arg(long)]
         reference: PathBuf,
-        /// The GenomeOS catalog pack directory (`manifest.json`, `score.sqlite`).
-        #[arg(long)]
-        catalog: PathBuf,
+        /// The model's catalog pack directory (`manifest.json`, `score.sqlite`).
+        #[arg(long, required_unless_present = "runs", conflicts_with = "runs")]
+        catalog: Option<PathBuf>,
         /// The task as JSON (see `pgsum::rows::Task`); `-` reads it from stdin.
+        #[arg(long, required_unless_present = "runs", conflicts_with = "runs")]
+        task: Option<PathBuf>,
+        /// Batches of many models in one run, as JSON (see `pgsum::row_sets::Runs`); `-` reads it from stdin. The
+        /// models share the genotype table; `--threads` workers build their batches.
         #[arg(long)]
-        task: PathBuf,
+        runs: Option<PathBuf>,
     },
     /// Build an allele-frequency table from population VCFs (for `score --fill-frequencies`).
     Frequencies {
@@ -520,7 +525,14 @@ fn main() -> ExitCode {
             reference,
             catalog,
             task,
-        } => return rows(&pack, &genotypes, &reference, &catalog, &task),
+            runs,
+        } => {
+            return match (pack, catalog, task, runs) {
+                (_, _, _, Some(runs)) => row_sets(&genotypes, &reference, &runs, threads),
+                (Some(pack), Some(catalog), Some(task), None) => rows(&pack, &genotypes, &reference, &catalog, &task),
+                _ => ExitCode::from(2),
+            };
+        }
         Command::Frequencies {
             vcf,
             field,
@@ -1565,27 +1577,19 @@ fn evidence(
     Ok(())
 }
 
-fn rows(pack: &Path, genotypes: &Path, reference: &Path, catalog: &Path, task: &Path) -> ExitCode {
-    let run = || -> Result<()> {
-        let text = if task == Path::new("-") {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(Error::io("<stdin>"))?;
-            s
-        } else {
-            std::fs::read_to_string(task).map_err(Error::io(task))?
-        };
-        let task = pgsum::rows::Task::parse(&text)?;
-        let (pack, table, reference_map) = (
-            Pack::open(pack)?,
-            GenotypeTable::open(genotypes)?,
-            Reference::open(reference)?,
-        );
-        let fasta = pgsum::rows::Fasta::open(reference)?;
-        let mut out = BufWriter::new(std::io::stdout().lock());
-        pgsum::rows::build(&pack, &table, &reference_map, &fasta, catalog, &task, &mut out)?;
-        out.flush().map_err(Error::io("<stdout>"))
-    };
-    match run() {
+fn read_text(path: &Path) -> Result<String> {
+    if path == Path::new("-") {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(Error::io("<stdin>"))?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path).map_err(Error::io(path))
+    }
+}
+
+/// The exit status of `rows`: 3 when the work is left to the caller.
+fn rows_status(result: Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("pgsum: {e}");
@@ -1596,6 +1600,32 @@ fn rows(pack: &Path, genotypes: &Path, reference: &Path, catalog: &Path, task: &
             }
         }
     }
+}
+
+fn rows(pack: &Path, genotypes: &Path, reference: &Path, catalog: &Path, task: &Path) -> ExitCode {
+    rows_status((|| {
+        let task = pgsum::rows::Task::parse(&read_text(task)?)?;
+        let (pack, table, reference_map) = (
+            Pack::open(pack)?,
+            GenotypeTable::open(genotypes)?,
+            Reference::open(reference)?,
+        );
+        let fasta = pgsum::rows::Fasta::open(reference)?;
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        pgsum::rows::build(&pack, &table, &reference_map, &fasta, catalog, &task, &mut out)?;
+        out.flush().map_err(Error::io("<stdout>"))
+    })())
+}
+
+fn row_sets(genotypes: &Path, reference: &Path, runs: &Path, threads: usize) -> ExitCode {
+    rows_status((|| {
+        let runs = pgsum::row_sets::Runs::parse(&read_text(runs)?)?;
+        let (table, reference_map) = (GenotypeTable::open(genotypes)?, Reference::open(reference)?);
+        let fasta = pgsum::rows::Fasta::open(reference)?;
+        let mut out = std::io::stdout();
+        pgsum::row_sets::build_all(&table, &reference_map, &fasta, &runs, threads, &mut out)?;
+        out.flush().map_err(Error::io("<stdout>"))
+    })())
 }
 
 fn inspect(path: &Path, header: bool, genotypes: Option<&Path>, options: &pgsum::score::Options) -> Result<()> {

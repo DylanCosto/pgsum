@@ -265,7 +265,7 @@ pub struct Entry {
 
 /// Targets with the gVCF records they were assessed from.
 #[derive(Default)]
-struct Block {
+pub(crate) struct Block {
     entries: Vec<Entry>,
     refs: Vec<u32>,
     offsets: Vec<u64>,
@@ -273,6 +273,33 @@ struct Block {
 }
 
 impl Block {
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn entry(&self, at: usize) -> &Entry {
+        &self.entries[at]
+    }
+
+    pub(crate) fn record_count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// The records of the entry at `at`, as indices for `record`.
+    pub(crate) fn record_ids(&self, at: usize) -> &[u32] {
+        let e = &self.entries[at];
+        &self.refs[e.first_ref as usize..e.first_ref as usize + e.ref_count as usize]
+    }
+
+    /// A gVCF line of the block.
+    pub(crate) fn record(&self, id: u32) -> &str {
+        let (a, b) = (
+            self.offsets[id as usize] as usize,
+            self.offsets[id as usize + 1] as usize,
+        );
+        std::str::from_utf8(&self.text[a..b]).unwrap_or("")
+    }
+
     fn write(&self, out: &mut impl Write) -> std::io::Result<()> {
         out.write_all(&(self.entries.len() as u64).to_le_bytes())?;
         for e in &self.entries {
@@ -749,7 +776,7 @@ impl GenotypeTable {
     }
 
     /// Block `i`, decompressing and checking it on first use.
-    fn block(&self, i: usize) -> Result<&Block> {
+    pub(crate) fn block(&self, i: usize) -> Result<&Block> {
         self.blocks[i]
             .get_or_init(|| {
                 let source = self.source.as_ref().ok_or("block not in memory")?;
@@ -763,6 +790,42 @@ impl GenotypeTable {
             })
             .as_ref()
             .map_err(|e| Error::Invalid(e.clone()))
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// The block and entry of a target, if the table has it. `hint` is where the last one was found: terms mostly
+    /// come in genome order, so the entries after it are tried first.
+    pub(crate) fn locate(&self, key: u64, hint: &mut (usize, usize)) -> Result<Option<(usize, usize)>> {
+        let mut i = hint.0;
+        if !(self.first_keys.get(i).is_some_and(|&k| k <= key) && key <= self.last_keys[i]) {
+            i = self.first_keys.partition_point(|&k| k <= key);
+            if i == 0 || key > self.last_keys[i - 1] {
+                return Ok(None);
+            }
+            i -= 1;
+            *hint = (i, 0);
+        }
+        let entries = &self.block(i)?.entries;
+        let near = &entries[hint.1.min(entries.len())..];
+        let at = match near.first() {
+            Some(e) if e.key <= key => {
+                // Step past the hint in doubling strides, then search the last one.
+                let mut stride = 4;
+                while stride < near.len() && near[stride].key <= key {
+                    stride *= 2;
+                }
+                hint.1 + near[..near.len().min(stride + 1)].partition_point(|e| e.key < key)
+            }
+            _ => entries.partition_point(|e| e.key < key),
+        };
+        if entries.get(at).is_some_and(|e| e.key == key) {
+            *hint = (i, at.saturating_sub(4));
+            return Ok(Some((i, at)));
+        }
+        Ok(None)
     }
 
     /// Decompress every block now, in parallel, rather than as scoring reaches them.

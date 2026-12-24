@@ -624,6 +624,30 @@ batch: `batch`, `result_sha256`, `delta` and, when the task keeps documents, `va
 On HG002 (126 models), 354 sample batches matched Python's byte for byte; one run of 200,000 terms took 4.4 s
 against about 28 s in Python.
 
+### Batches of many models in one run (`rows --runs`)
+
+One process per task opens the genotype table and decompresses its blocks again for every task, and assembles
+every row as a tree of JSON values. `pgsum rows --genotypes <table> --reference <FASTA> --runs <json|->
+--threads N` (`src/row_sets.rs`) builds the same batches, byte for byte, for all models at once:
+
+- The input has the task's shared fields once and, per model, its pack, catalog directory, two input digests and
+  `runs`, a list of `[first batch, number of batches]`. The output has one line per batch: `model` (the index in
+  the input), `batch`, `result_sha256`, `delta`. The lines of a run stay together; runs come in any order.
+- Threads take runs from one queue and share the table, so each block is decompressed once.
+- A gVCF record and a call are written as JSON the first time a row needs them and copied after that. They come
+  from the functions `evidence` uses, with the same check that the rebuilt call equals pgsum's.
+- Every check of the one-model builder is kept: the term described from its source line must agree with the
+  pack's (position, alleles, orientation, review), and the contribution computed from the source line's weight
+  must equal pgsum's, digits and exponent included.
+- A term that is not an additive SNV with literal alleles and a valid weight is described by the one-model
+  builder's own functions.
+- A run with a non-ASCII source line is reported as `unsupported` and left to the caller; the other runs go on.
+
+`rows::build` stays the reference. `tests/row_sets_fixture.rs` compares the two on every synthetic score and on a
+generated one with all pairs of bases at every position, many weight texts and every weight model. On one genome
+and 126 models (61.0 million terms, 30,583 batches) every digest and checkpoint delta was the same; the run took
+56 s with 10 threads and 13 GB of memory on a loaded machine.
+
 ## Pack format (`pgsum-pack-v3`, v4 with indel orientations)
 
 One file per score, `<pgs_id>.pgsp`: magic bytes, a JSON header, then one zstd frame (level 3) holding the
