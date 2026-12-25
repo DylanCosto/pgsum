@@ -396,7 +396,7 @@ pub fn place(
             mean,
             sd,
             percentile: percentile(v, &in_group),
-            z: (in_group.len() >= 2 && sd > 0.0).then(|| (v - mean) / sd),
+            z: (in_group.len() >= 2 && sd > 0.0).then_some((v - mean) / sd),
         });
     }
     placements.sort_by(|a, b| a.group.cmp(&b.group));

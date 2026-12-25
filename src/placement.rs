@@ -311,7 +311,7 @@ pub fn distribution(x: f64, reference: &[f64]) -> Distribution {
         n_equal: equal as u64,
         n_above: (n - below - equal) as u64,
         percentile: 100.0 * (below as f64 + 0.5 * equal as f64) / n as f64,
-        z: (n >= 2 && sd > 0.0).then(|| (x - mean) / sd),
+        z: (n >= 2 && sd > 0.0).then_some((x - mean) / sd),
     }
 }
 
@@ -1101,7 +1101,7 @@ pub fn place(
     }
     let deviation = fsum(total.iter().copied());
     let sign = if deviation >= 0.0 { 1.0 } else { -1.0 };
-    let share = |x: f64| (deviation != 0.0).then(|| x / deviation);
+    let share = |x: f64| (deviation != 0.0).then_some(x / deviation);
     let top_window = windows
         .iter()
         .map(|((c, k), (parts, lines))| (*c, *k, fsum(parts.iter().copied()), *lines))
