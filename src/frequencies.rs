@@ -149,6 +149,8 @@ struct Decoded {
 impl Decoded {
     /// `None` when any record of the block is damaged.
     fn new(bytes: Vec<u8>, records: usize) -> Option<Decoded> {
+        // The header's count is not covered by the block's digest; a record takes at least four bytes.
+        let records = records.min(bytes.len() / 4);
         let (mut keys, mut payloads) = (Vec::with_capacity(records), Vec::with_capacity(records));
         let (mut at, mut previous) = (0usize, 0u64);
         while at < bytes.len() {
@@ -480,6 +482,10 @@ mod tests {
     fn a_damaged_record_refuses_the_whole_block() {
         let good = block();
         assert!(Decoded::new(good[..good.len() - 1].to_vec(), RECORDS.len()).is_none());
+        assert!(
+            Decoded::new(good.clone(), usize::MAX).is_some(),
+            "a wrong count alone does no harm"
+        );
         let mut not_text = good.clone();
         *not_text.last_mut().unwrap() = 0xff;
         assert!(Decoded::new(not_text, RECORDS.len()).is_none());
