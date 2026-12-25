@@ -662,7 +662,7 @@ fn main() -> ExitCode {
                     2
                 },
             });
-            score(
+            let scored = score(
                 &table,
                 &packs,
                 &out,
@@ -674,7 +674,11 @@ fn main() -> ExitCode {
                 group_panel.as_ref(),
                 sex,
                 reference.placement_positions.as_deref(),
-            )
+            );
+            // Every output is written by now, and the process ends here. Its exit gives the tables' memory back at
+            // once; dropping them would free gigabytes piece by piece first.
+            std::mem::forget((table, panel, group_panel, fill));
+            scored
         }),
         Command::Run {
             preflight,
