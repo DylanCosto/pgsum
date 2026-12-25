@@ -65,12 +65,12 @@ pub struct Header {
 }
 
 /// One population record at a position.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Record {
-    pub ref_allele: String,
-    pub alt: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record<'a> {
+    pub ref_allele: &'a str,
+    pub alt: &'a str,
     /// The INFO field's value as written; `None` when the record lacks the field.
-    pub frequency: Option<String>,
+    pub frequency: Option<&'a str>,
     pub multiallelic: bool,
 }
 
@@ -119,33 +119,59 @@ fn encode_payload(out: &mut Vec<u8>, r: &[u8], a: &[u8], frequency: Option<&[u8]
     }
 }
 
-fn decode_block(bytes: &[u8]) -> Option<Vec<(u64, Record)>> {
-    let mut out = Vec::new();
-    let (mut at, mut previous) = (0usize, 0u64);
-    let text = |at: &mut usize| -> Option<String> {
+/// The payload at `at` (see `encode_payload`), leaving `at` behind it.
+fn decode_payload<'a>(bytes: &'a [u8], at: &mut usize) -> Option<Record<'a>> {
+    let text = |at: &mut usize| -> Option<&'a str> {
         let len = varint(bytes, at)? as usize;
-        let s = std::str::from_utf8(bytes.get(*at..*at + len)?).ok()?.to_owned();
+        let s = std::str::from_utf8(bytes.get(*at..at.checked_add(len)?)?).ok()?;
         *at += len;
         Some(s)
     };
-    while at < bytes.len() {
-        previous += varint(bytes, &mut at)?;
-        let ref_allele = text(&mut at)?;
-        let alt = text(&mut at)?;
-        let flags = *bytes.get(at)?;
-        at += 1;
-        let frequency = if flags & 2 != 0 { Some(text(&mut at)?) } else { None };
-        out.push((
-            previous,
-            Record {
-                ref_allele,
-                alt,
-                frequency,
-                multiallelic: flags & 1 != 0,
-            },
-        ));
+    let (ref_allele, alt) = (text(at)?, text(at)?);
+    let flags = *bytes.get(*at)?;
+    *at += 1;
+    Some(Record {
+        ref_allele,
+        alt,
+        frequency: if flags & 2 != 0 { Some(text(at)?) } else { None },
+        multiallelic: flags & 1 != 0,
+    })
+}
+
+/// A block in memory: its uncompressed bytes, and each record's key and where its payload starts. A record is read
+/// from the bytes when it is asked for, so that no memory of its own is needed for each of its texts.
+struct Decoded {
+    bytes: Box<[u8]>,
+    keys: Box<[u64]>,
+    payloads: Box<[u32]>,
+}
+
+impl Decoded {
+    /// `None` when any record of the block is damaged.
+    fn new(bytes: Vec<u8>, records: usize) -> Option<Decoded> {
+        let (mut keys, mut payloads) = (Vec::with_capacity(records), Vec::with_capacity(records));
+        let (mut at, mut previous) = (0usize, 0u64);
+        while at < bytes.len() {
+            previous += varint(&bytes, &mut at)?;
+            keys.push(previous);
+            payloads.push(u32::try_from(at).ok()?);
+            decode_payload(&bytes, &mut at)?;
+        }
+        Some(Decoded {
+            bytes: bytes.into(),
+            keys: keys.into(),
+            payloads: payloads.into(),
+        })
     }
-    Some(out)
+
+    /// The records with this key, in source order.
+    fn with_key(&self, key: u64) -> impl Iterator<Item = Option<Record<'_>>> {
+        let from = self.keys.partition_point(|k| *k < key);
+        let of_key = self.keys[from..].iter().take_while(move |k| **k == key);
+        of_key
+            .zip(&self.payloads[from..])
+            .map(|(_, at)| decode_payload(&self.bytes, &mut (*at as usize)))
+    }
 }
 
 /// Reads the file and hashes what it reads.
@@ -338,7 +364,7 @@ pub struct FrequencyTable {
     pub path: PathBuf,
     body: memmap2::Mmap,
     body_start: usize,
-    decoded: Vec<OnceLock<Vec<(u64, Record)>>>,
+    decoded: Vec<OnceLock<Decoded>>,
 }
 
 impl FrequencyTable {
@@ -368,12 +394,16 @@ impl FrequencyTable {
         })
     }
 
-    fn block(&self, i: usize) -> Result<&[(u64, Record)]> {
+    fn damaged(&self, i: usize) -> Error {
+        Error::Invalid(format!("{}: block {i} is damaged", self.path.display()))
+    }
+
+    fn block(&self, i: usize) -> Result<&Decoded> {
         if let Some(b) = self.decoded[i].get() {
             return Ok(b);
         }
         let info = &self.header.blocks[i];
-        let bad = || Error::Invalid(format!("{}: block {i} is damaged", self.path.display()));
+        let bad = || self.damaged(i);
         let start = self.body_start + info.offset as usize;
         let frame = self
             .body
@@ -383,12 +413,12 @@ impl FrequencyTable {
         if format!("sha256:{}", hex(&Sha256::digest(&bytes))) != info.sha256 {
             return Err(bad());
         }
-        let records = decode_block(&bytes).ok_or_else(bad)?;
-        Ok(self.decoded[i].get_or_init(|| records))
+        let decoded = Decoded::new(bytes, info.records as usize).ok_or_else(bad)?;
+        Ok(self.decoded[i].get_or_init(|| decoded))
     }
 
     /// Every record at `contig`:`pos`, in source order.
-    pub fn at(&self, contig: u8, pos: u32) -> Result<Vec<&Record>> {
+    pub fn at(&self, contig: u8, pos: u32) -> Result<Vec<Record<'_>>> {
         let k = key(contig, pos);
         let first = self.header.blocks.partition_point(|b| b.last_key < k);
         let mut out = Vec::new();
@@ -396,10 +426,66 @@ impl FrequencyTable {
             if self.header.blocks[i].first_key > k {
                 break;
             }
-            let block = self.block(i)?;
-            let from = block.partition_point(|(key, _)| *key < k);
-            out.extend(block[from..].iter().take_while(|(key, _)| *key == k).map(|(_, r)| r));
+            for record in self.block(i)?.with_key(k) {
+                out.push(record.ok_or_else(|| self.damaged(i))?);
+            }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records as they are in a block: key, REF, ALT, frequency, multi-allelic.
+    const RECORDS: [(u64, &str, &str, Option<&str>, bool); 5] = [
+        (7, "C", "T", Some("0.25"), false),
+        (9, "A", "C", Some("0.3"), true),
+        (9, "ACGT", "", Some(""), false),
+        (9, "A", "<DEL>", None, true),
+        (1 << 33, "G", "A", Some("0.1233"), false),
+    ];
+
+    fn block() -> Vec<u8> {
+        let (mut out, mut previous) = (Vec::new(), 0);
+        for (key, r, a, f, multiallelic) in RECORDS {
+            put_varint(&mut out, key - previous);
+            previous = key;
+            encode_payload(&mut out, r.as_bytes(), a.as_bytes(), f.map(str::as_bytes), multiallelic);
+        }
+        out
+    }
+
+    #[test]
+    fn records_are_found_by_key_in_source_order() {
+        let decoded = Decoded::new(block(), RECORDS.len()).unwrap();
+        for key in [0, 7, 8, 9, 10, 1 << 33, u64::MAX] {
+            let found: Vec<Record> = decoded.with_key(key).map(Option::unwrap).collect();
+            let expected: Vec<Record> = RECORDS
+                .iter()
+                .filter(|r| r.0 == key)
+                .map(|&(_, ref_allele, alt, frequency, multiallelic)| Record {
+                    ref_allele,
+                    alt,
+                    frequency,
+                    multiallelic,
+                })
+                .collect();
+            assert_eq!(found, expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_record_refuses_the_whole_block() {
+        let good = block();
+        assert!(Decoded::new(good[..good.len() - 1].to_vec(), RECORDS.len()).is_none());
+        let mut not_text = good.clone();
+        *not_text.last_mut().unwrap() = 0xff;
+        assert!(Decoded::new(not_text, RECORDS.len()).is_none());
+        let mut too_long = good;
+        put_varint(&mut too_long, 1);
+        put_varint(&mut too_long, u64::MAX);
+        assert!(Decoded::new(too_long, RECORDS.len()).is_none());
     }
 }
