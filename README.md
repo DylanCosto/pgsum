@@ -105,6 +105,9 @@ pgsum evidence packs/PGS000001.pgsp --genotypes sample.pgsg --reference GRCh38.f
 
 # GenomeOS evidence batches (rows, digests, checkpoint deltas) for one model; see DESIGN.md.
 pgsum rows packs/PGS000001.pgsp --genotypes sample.pgsg --reference GRCh38.fa --catalog catalog/PGS000001 --task task.json
+
+# The same batches for many models in one run, sharing the table between threads.
+pgsum rows --genotypes sample.pgsg --reference GRCh38.fa --runs runs.json --threads 10
 ```
 
 Many scores at once: `--pack` takes files or directories and can be repeated, `--pack-list` reads paths from

@@ -162,7 +162,7 @@ pub fn resolve_alleles(
     if contig > 22 {
         return Ok(Omitted("no_frequency_source_for_contig"));
     }
-    let records: Vec<&Record> = table.at(contig, pos)?;
+    let records: Vec<Record> = table.at(contig, pos)?;
     if let Some(r) = records.iter().find(|r| r.alt.contains(',')) {
         return invalid!(
             "the frequency table has a multi-ALT record at {}:{} ({}); split multi-allelic sites first",
@@ -174,30 +174,25 @@ pub fn resolve_alleles(
     if records.is_empty() {
         return Ok(Omitted("site_absent"));
     }
-    let same = |r: &&&Record| {
-        let (mut a, mut b) = ([effect, other], [r.ref_allele.as_str(), r.alt.as_str()]);
+    let same = |r: &&Record| {
+        let (mut a, mut b) = ([effect, other], [r.ref_allele, r.alt]);
         a.sort_unstable();
         b.sort_unstable();
         a == b
     };
-    let matches: Vec<&&Record> = records.iter().filter(same).collect();
+    let matches: Vec<&Record> = records.iter().filter(same).collect();
     let record = match matches[..] {
         [] => return Ok(Omitted("alleles_differ")),
-        [one] => *one,
+        [one] => one,
         _ => return Ok(Omitted("multiple_matching_records")),
     };
-    let Some(f) = record
-        .frequency
-        .as_deref()
-        .and_then(Decimal::parse)
-        .filter(is_probability)
-    else {
+    let Some(f) = record.frequency.and_then(Decimal::parse).filter(is_probability) else {
         return Ok(Omitted("frequency_missing_or_invalid"));
     };
     let Some(w2) = w2 else {
         return Ok(Omitted("non_additive_model"));
     };
-    let text = record.frequency.clone().expect("parsed above");
+    let text = record.frequency.expect("parsed above").to_owned();
     if effect == record.alt {
         return Ok(Outcome::Filled {
             method: format!("{method}:effect_is_alt"),

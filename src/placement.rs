@@ -38,13 +38,33 @@ use crate::score::{Coefficient, Contribution, ExactSum, Options, Plan};
 use crate::term::{CONTIGS, contig_code_of_name};
 use crate::{Error, Result, invalid};
 
+/// A panel line. An allele that is not one letter is 0: placement reads single-base alleles only.
+#[derive(Clone, Copy)]
+struct PanelLine {
+    contig: u8,
+    pos: u32,
+    reference: u8,
+    alt: u8,
+}
+
+fn position_key(contig: u8, pos: u32) -> u64 {
+    (contig as u64) << 32 | pos as u64
+}
+
+/// The lines of a piece of a bim, or its first invalid line and, when that is what is wrong, its position field.
+type BimPiece = std::result::Result<Vec<PanelLine>, (usize, Option<String>)>;
+
+/// The bytes of a bim read at a time by one thread.
+const BIM_CHUNK: usize = 4 << 20;
+
 /// A PLINK 1 panel, memory-mapped.
 pub struct PlinkPanel {
     pub path: PathBuf,
     pub samples: Vec<String>,
     /// Per line: contig code, position, REF (`A2`), ALT (`A1`).
-    lines: Vec<(u8, u32, String, String)>,
-    by_position: HashMap<(u8, u32), Vec<u32>>,
+    lines: Vec<PanelLine>,
+    /// The lines' `(position_key, line)`, in that order.
+    by_position: Vec<(u64, u32)>,
     bed: memmap2::Mmap,
     bytes_per_line: usize,
 }
@@ -59,23 +79,71 @@ impl PlinkPanel {
             .map(|l| l.split_whitespace().nth(1).unwrap_or_default().to_owned())
             .collect();
         let bim = std::fs::read_to_string(with("bim")).map_err(Error::io(with("bim")))?;
-        let mut lines = Vec::new();
-        let mut by_position: HashMap<(u8, u32), Vec<u32>> = HashMap::new();
-        for (i, line) in bim.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let [chrom, _id, _cm, pos, a1, a2] = f[..] else {
-                return invalid!("{}: line {} does not have six fields", with("bim").display(), i + 1);
+        // Pieces that end at a line end, read in parallel. A piece's error is its first invalid line, counted from
+        // the start of the piece.
+        let mut pieces = Vec::new();
+        let mut rest = bim.as_str();
+        while !rest.is_empty() {
+            let end = match rest.as_bytes().get(BIM_CHUNK..) {
+                Some(tail) => tail
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(rest.len(), |i| BIM_CHUNK + i + 1),
+                None => rest.len(),
             };
-            let contig = match chrom {
-                "PAR1" | "PAR2" => 23,
-                _ => contig_code_of_name(chrom).unwrap_or(0),
-            };
-            let pos: u32 = pos
-                .parse()
-                .map_err(|_| Error::Invalid(format!("{}: invalid position {pos}", with("bim").display())))?;
-            by_position.entry((contig, pos)).or_default().push(i as u32);
-            lines.push((contig, pos, a2.to_owned(), a1.to_owned()));
+            let (piece, after) = rest.split_at(end);
+            pieces.push(piece);
+            rest = after;
         }
+        let read: Vec<BimPiece> = pieces
+            .par_iter()
+            .map(|piece| {
+                piece
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .enumerate()
+                    .map(|(i, line)| {
+                        let mut fields = line.split_whitespace();
+                        let mut next = || fields.next().ok_or((i, None));
+                        let (chrom, _id, _cm, pos, a1, a2) = (next()?, next()?, next()?, next()?, next()?, next()?);
+                        if fields.next().is_some() {
+                            return Err((i, None));
+                        }
+                        let contig = match chrom {
+                            "PAR1" | "PAR2" => 23,
+                            _ => contig_code_of_name(chrom).unwrap_or(0),
+                        };
+                        let letter = |a: &str| if let [b] = a.as_bytes() { *b } else { 0 };
+                        Ok(PanelLine {
+                            contig,
+                            pos: pos.parse().map_err(|_| (i, Some(pos.to_owned())))?,
+                            reference: letter(a2),
+                            alt: letter(a1),
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut lines = Vec::new();
+        for piece in read {
+            match piece {
+                Ok(more) => lines.extend(more),
+                Err((_, Some(pos))) => return invalid!("{}: invalid position {pos}", with("bim").display()),
+                Err((i, None)) => {
+                    return invalid!(
+                        "{}: line {} does not have six fields",
+                        with("bim").display(),
+                        lines.len() + i + 1
+                    );
+                }
+            }
+        }
+        let mut by_position: Vec<(u64, u32)> = lines
+            .par_iter()
+            .enumerate()
+            .map(|(i, l)| (position_key(l.contig, l.pos), i as u32))
+            .collect();
+        by_position.par_sort_unstable();
         let file = File::open(bed).map_err(Error::io(bed))?;
         // SAFETY: the panel is read-only while it is used.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(Error::io(bed))?;
@@ -98,10 +166,36 @@ impl PlinkPanel {
         })
     }
 
+    /// The lines at a position. Terms mostly come in position order, so the search starts at `hint` (the end of
+    /// the previous one) and widens from there.
+    fn lines_at(&self, contig: u8, pos: u32, hint: &mut usize) -> &[(u64, u32)] {
+        let key = position_key(contig, pos);
+        let index = &self.by_position;
+        let mut low = (*hint).min(index.len());
+        if low > 0 && index[low - 1].0 >= key {
+            low = 0;
+        }
+        let mut step = 16;
+        while index.get(low + step).is_some_and(|(k, _)| *k < key) {
+            low += step;
+            step *= 2;
+        }
+        let high = (low + step).min(index.len());
+        let start = low + index[low..high].partition_point(|(k, _)| *k < key);
+        let count = index[start..].iter().take_while(|(k, _)| *k == key).count();
+        *hint = start + count;
+        &index[start..start + count]
+    }
+
+    /// The packed genotypes of `line`.
+    fn row(&self, line: u32) -> &[u8] {
+        let start = 3 + line as usize * self.bytes_per_line;
+        &self.bed[start..start + self.bytes_per_line]
+    }
+
     /// ALT dosage of every sample at `line` (`None` when missing).
     fn dosages(&self, line: u32) -> impl Iterator<Item = Option<u8>> + '_ {
-        let start = 3 + line as usize * self.bytes_per_line;
-        let bytes = &self.bed[start..start + self.bytes_per_line];
+        let bytes = self.row(line);
         (0..self.samples.len()).map(move |s| match (bytes[s / 4] >> (2 * (s % 4))) & 3 {
             0 => Some(2),
             2 => Some(1),
@@ -217,7 +311,7 @@ pub fn distribution(x: f64, reference: &[f64]) -> Distribution {
         n_equal: equal as u64,
         n_above: (n - below - equal) as u64,
         percentile: 100.0 * (below as f64 + 0.5 * equal as f64) / n as f64,
-        z: (n >= 2 && sd > 0.0).then(|| (x - mean) / sd),
+        z: (n >= 2 && sd > 0.0).then_some((x - mean) / sd),
     }
 }
 
@@ -430,104 +524,252 @@ pub fn scorable_positions(
     Ok(out)
 }
 
-/// Place `pack`'s score for the sample among `group` of `panel`. `fill` is the sample's fill result, if any.
-#[allow(clippy::too_many_arguments)]
-pub fn place(
-    pack: &Pack,
-    genotypes: &GenotypeTable,
-    options: &Options,
-    panel: &PlinkPanel,
-    groups: &HashMap<String, String>,
-    column: &str,
-    group: &str,
-    frequencies: Option<&FrequencyTable>,
-    raw_score: &Decimal,
-    sample_fill_sum: &Decimal,
-    regions: &[Region],
-    sex: Option<crate::score::Sex>,
-) -> Result<GroupPlacement> {
-    // The sample's scorable SNV terms.
-    let mut observed = Vec::new();
-    for (i, term) in pack.terms_from(0).enumerate() {
-        let term = term?;
-        let o = crate::score::outcome(&term, genotypes, options)?;
-        let Some(c) = o.contribution else { continue };
-        if term.model != crate::term::Model::Additive {
-            return invalid!(
-                "{}: term {} is not additive; placement takes additive scores",
-                pack.header.pgs_id,
-                i + 1
-            );
+/// Samples as a mask over the packed genotypes of a panel line: `01` at each sample's two bits.
+struct GenotypeMask(Vec<u8>);
+
+impl GenotypeMask {
+    fn new(samples: &[bool]) -> GenotypeMask {
+        let mut mask = vec![0u8; samples.len().div_ceil(4)];
+        for (s, _) in samples.iter().enumerate().filter(|(_, on)| **on) {
+            mask[s / 4] |= 1 << (2 * (s % 4));
         }
-        let Plan::Snv { key, effect_is_alt } = crate::score::plan(&term, options).0 else {
-            return invalid!(
-                "{}: term {} is a scorable sequence term; placement takes SNVs",
-                pack.header.pgs_id,
-                i + 1
-            );
-        };
-        let (contig, pos, r, a) = unpack_key(key);
-        if sex.is_some_and(|s| s.xy) && contig == 23 && !crate::score::in_par(pos) {
-            return invalid!(
-                "{}: placing a score with hemizygous chrX terms for an XY sample is not supported yet",
-                pack.header.pgs_id
-            );
-        }
-        let weight = crate::score::contribution(crate::term::Model::Additive, &term.weights, 1)
-            .ok_or_else(|| Error::Invalid(format!("{}: term {} has no weight", pack.header.pgs_id, i + 1)))?;
-        observed.push(Observed {
-            ordinal: i as u64 + 1,
-            contig,
-            pos,
-            ref_allele: r,
-            alt: a,
-            effect: if effect_is_alt { a } else { r },
-            dosage: o
-                .expected_effect_dosage
-                .as_ref()
-                .map(|d| d.to_python_string().parse::<f64>().expect("validated dosage"))
-                .unwrap_or_else(|| o.effect_dosage.unwrap_or(0) as f64),
-            weight,
-            contribution: c,
-        });
+        GenotypeMask(mask)
     }
-    // Coefficients on panel lines, each held at the smallest exponent of the weights it sums, and what matched
-    // how.
-    let mut coef: HashMap<u32, (BigInt, i64)> = HashMap::new();
-    let add = |coef: &mut HashMap<u32, (BigInt, i64)>, line: u32, w: &Contribution, negate: bool| {
-        let entry = coef.entry(line).or_insert_with(|| (BigInt::zero(), w.exponent));
-        if w.exponent < entry.1 {
-            entry.0 *= BigInt::from(10u8).pow((entry.1 - w.exponent) as u32);
-            entry.1 = w.exponent;
+
+    /// The ALT alleles and the called samples among the mask's samples.
+    fn alt_and_called(&self, row: &[u8]) -> (u64, u64) {
+        let (mut alt, mut called) = (0u64, 0u64);
+        for (w, m) in row.chunks(8).zip(self.0.chunks(8)) {
+            // PLINK codes: 00 two ALT, 01 missing, 10 one ALT, 11 none.
+            let (w, m) = (word(w), word(m));
+            let (low, high) = (w & m, (w >> 1) & m);
+            called += (m & !(low & !high)).count_ones() as u64;
+            alt += 2 * (m & !low & !high).count_ones() as u64 + (high & !low).count_ones() as u64;
         }
-        let v = scaled(w, entry.1);
-        if negate { entry.0 -= v } else { entry.0 += v }
-    };
-    let mut constant = ExactSum::default();
-    let mut matched_by: BTreeMap<String, u64> = BTreeMap::new();
-    let (mut absent_fill, mut absent_actual) = (ExactSum::default(), ExactSum::default());
-    let (mut omitted_abs, mut omitted_sample) = (ExactSum::default(), ExactSum::default());
-    let mut homref_shift = ExactSum::default();
-    let (mut matched, mut absent, mut filled) = (0u64, 0u64, 0u64);
-    let mut omitted = Vec::new();
-    // The sample's ALT dosage on each line a term touches (for `contributions`).
-    let mut sample_alt: HashMap<u32, f64> = HashMap::new();
+        (alt, called)
+    }
+
+    /// The mask's samples whose genotype is missing, in order.
+    fn missing<'a>(&'a self, row: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+        row.chunks(8).zip(self.0.chunks(8)).enumerate().flat_map(|(i, (w, m))| {
+            let (w, m) = (word(w), word(m));
+            let mut bits = w & !(w >> 1) & m;
+            std::iter::from_fn(move || {
+                let bit = (bits != 0).then(|| bits.trailing_zeros() as usize)?;
+                bits &= bits - 1;
+                Some(32 * i + bit / 2)
+            })
+        })
+    }
+}
+
+fn word(bytes: &[u8]) -> u64 {
+    let mut b = [0u8; 8];
+    b[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(b)
+}
+
+/// The ALT frequency for a count of ALT alleles among called samples.
+fn frequency((alt, called): (u64, u64)) -> f64 {
+    if called == 0 {
+        f64::NAN
+    } else {
+        alt as f64 / (2 * called) as f64
+    }
+}
+
+/// A scored line whose coefficient fits 128-bit sums.
+struct IntegerLine {
+    /// Its place among the scored lines.
+    index: usize,
+    line: u32,
+    value: i128,
+    /// The place of its exponent among the exponents used.
+    bucket: usize,
+}
+
+/// The lines one thread sums at a time.
+const LINE_CHUNK: usize = 4096;
+
+/// A chunk's sums, per sample.
+struct LineSums {
+    /// Per exponent, then per sample.
+    sums: Vec<i128>,
+    imputed: Vec<f64>,
+    missing: Vec<u64>,
+    /// Per line of the chunk: the group's ALT alleles and called samples.
+    group_counts: Vec<(u64, u64)>,
+}
+
+/// Coefficients below this are summed in 64 bits: `LINE_CHUNK` lines × 2 alleles × 2^49 < 2^63.
+const NARROW: u128 = 1 << 49;
+
+fn sum_lines(panel: &PlinkPanel, chunk: &[IntegerLine], exponents: &[i64], group: &GenotypeMask) -> LineSums {
+    let n = panel.samples.len();
+    let everyone = GenotypeMask::new(&vec![true; n]);
+    let (mut sums, mut imputed, mut missing) = (vec![0i128; exponents.len() * n], vec![0f64; n], vec![0u64; n]);
+    let mut group_counts = Vec::with_capacity(chunk.len());
+    let mut narrow: Vec<Vec<(i64, &[u8])>> = vec![Vec::new(); exponents.len()];
+    for l in chunk {
+        let row = panel.row(l.line);
+        let counts = group.alt_and_called(row);
+        group_counts.push(counts);
+        for s in everyone.missing(row) {
+            imputed[s] += l.value as f64 * 10f64.powi(exponents[l.bucket] as i32) * 2.0 * frequency(counts);
+            missing[s] += 1;
+        }
+        if l.value.unsigned_abs() < NARROW {
+            narrow[l.bucket].push((l.value as i64, row));
+        } else {
+            let sums = &mut sums[l.bucket * n..(l.bucket + 1) * n];
+            for (sum, d) in sums.iter_mut().zip(panel.dosages(l.line)) {
+                *sum += l.value * d.unwrap_or(0) as i128;
+            }
+        }
+    }
+    let mut here = vec![[0i64; 4]; panel.bytes_per_line];
+    for (rows, sums) in narrow.iter().zip(sums.chunks_mut(n)) {
+        if rows.is_empty() {
+            continue;
+        }
+        here.fill([0; 4]);
+        for four in rows.chunks(4) {
+            add_four(four, &mut here);
+        }
+        for (sum, x) in sums.iter_mut().zip(here.as_flattened()) {
+            *sum += *x as i128;
+        }
+    }
+    LineSums {
+        sums,
+        imputed,
+        missing,
+        group_counts,
+    }
+}
+
+/// Add up to four lines' `coefficient × ALT dosage` to every sample's sum (a missing genotype adds nothing). The
+/// four genotypes of a sample index a table of their 256 possible sums.
+fn add_four(lines: &[(i64, &[u8])], sums: &mut [[i64; 4]]) {
+    let empty = vec![0u8; if lines.len() < 4 { sums.len() } else { 0 }];
+    let line = |i: usize| lines.get(i).copied().unwrap_or((0, &empty));
+    let [(c0, a), (c1, b), (c2, c), (c3, d)] = [line(0), line(1), line(2), line(3)];
+    // PLINK codes: 0 two ALT, 1 missing, 2 one, 3 none.
+    let add = |c: i64, code: usize| [2 * c, 0, c, 0][code & 3];
+    let mut table = [0i64; 256];
+    for (x, sum) in table.iter_mut().enumerate() {
+        *sum = add(c0, x) + add(c1, x >> 2) + add(c2, x >> 4) + add(c3, x >> 6);
+    }
+    for ((((sums, &a), &b), &c), &d) in sums.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+        let genotypes = u32::from_le_bytes([a, b, c, d]);
+        for (k, sum) in sums.iter_mut().enumerate() {
+            // One sample's two bits of each line, brought together in the top byte.
+            let two = (genotypes >> (2 * k)) & 0x0303_0303;
+            *sum += table[(two.wrapping_mul(0x0104_1040) >> 24) as usize];
+        }
+    }
+}
+
+/// The terms one thread reads at a time.
+const TERM_CHUNK: usize = 1 << 16;
+
+/// A term's weight, added to the coefficient of a panel line (with the opposite sign for `negate`).
+struct Added<'a> {
+    line: u32,
+    negate: bool,
+    /// The sample's ALT dosage on the line, as this term reads it.
+    sample_alt: f64,
+    weight: &'a Contribution,
+}
+
+/// How a run of terms matched the panel.
+#[derive(Default)]
+struct Matched<'a> {
+    added: Vec<Added<'a>>,
+    constant: ExactSum,
+    matched_by: BTreeMap<&'static str, u64>,
+    absent_fill: ExactSum,
+    absent_actual: ExactSum,
+    omitted_abs: ExactSum,
+    omitted_sample: ExactSum,
+    homref_shift: ExactSum,
+    matched: u64,
+    absent: u64,
+    filled: u64,
+    omitted: Vec<OmittedTerm>,
+}
+
+impl Matched<'_> {
+    /// Append the result of the terms that follow.
+    fn merge(&mut self, next: Self) {
+        self.added.extend(next.added);
+        self.constant.merge(next.constant);
+        for (kind, n) in next.matched_by {
+            *self.matched_by.entry(kind).or_default() += n;
+        }
+        self.absent_fill.merge(next.absent_fill);
+        self.absent_actual.merge(next.absent_actual);
+        self.omitted_abs.merge(next.omitted_abs);
+        self.omitted_sample.merge(next.omitted_sample);
+        self.homref_shift.merge(next.homref_shift);
+        self.matched += next.matched;
+        self.absent += next.absent;
+        self.filled += next.filled;
+        self.omitted.extend(next.omitted);
+    }
+}
+
+/// A panel line with its coefficient `value × 10^exponent`.
+struct ScoredLine {
+    line: u32,
+    value: BigInt,
+    /// The smallest exponent of the weights added.
+    exponent: i64,
+    /// The sample's ALT dosage, as the first term on the line reads it.
+    sample_alt: f64,
+}
+
+impl ScoredLine {
+    /// The line's coefficient, unless its weights cancel.
+    fn of(added: &[Added]) -> Option<ScoredLine> {
+        let first = added.first()?;
+        let exponent = added.iter().map(|a| a.weight.exponent).min()?;
+        let mut value = BigInt::zero();
+        for a in added {
+            let v = scaled(a.weight, exponent);
+            if a.negate { value -= v } else { value += v }
+        }
+        (!value.is_zero()).then_some(ScoredLine {
+            line: first.line,
+            value,
+            exponent,
+            sample_alt: first.sample_alt,
+        })
+    }
+}
+
+fn match_terms<'a>(
+    pack: &Pack,
+    panel: &PlinkPanel,
+    frequencies: Option<&FrequencyTable>,
+    terms: &'a [Observed],
+) -> Result<Matched<'a>> {
+    let mut m = Matched::default();
+    let mut hint = 0;
     let base = |b: u8| (b as char).to_string();
-    for t in &observed {
-        let here: &[u32] = panel.by_position.get(&(t.contig, t.pos)).map_or(&[], |v| v.as_slice());
+    for t in terms {
+        let here = panel.lines_at(t.contig, t.pos, &mut hint);
         let pair = |l: u32| {
-            let (_, _, r, a) = &panel.lines[l as usize];
-            let (mut x, mut y) = ([r.as_str(), a.as_str()], [base(t.ref_allele), base(t.alt)]);
-            x.sort_unstable();
-            y.sort_unstable();
-            x[0] == y[0] && x[1] == y[1]
+            let line = &panel.lines[l as usize];
+            (line.reference, line.alt) == (t.ref_allele, t.alt) || (line.reference, line.alt) == (t.alt, t.ref_allele)
         };
-        let matches: Vec<u32> = here.iter().copied().filter(|&l| pair(l)).collect();
-        if matches.len() > 1 {
+        let mut matches = here.iter().map(|&(_, l)| l).filter(|&l| pair(l));
+        let found = matches.next();
+        if matches.next().is_some() {
             return invalid!("{}: several panel lines match term {}", pack.header.pgs_id, t.ordinal);
         }
-        let Some(&line) = matches.first() else {
-            absent += 1;
+        let Some(line) = found else {
+            m.absent += 1;
             let effect = base(t.effect);
             let other = if t.effect == t.ref_allele {
                 base(t.alt)
@@ -546,23 +788,23 @@ pub fn place(
             };
             match outcome {
                 FillOutcome::Filled { contribution, .. } => {
-                    filled += 1;
-                    absent_fill.add(&contribution);
-                    absent_actual.add(&t.contribution);
+                    m.filled += 1;
+                    m.absent_fill.add(&contribution);
+                    m.absent_actual.add(&t.contribution);
                 }
                 FillOutcome::Omitted(reason) => {
-                    omitted_sample.add(&t.contribution);
-                    omitted_abs.add(&Contribution {
+                    m.omitted_sample.add(&t.contribution);
+                    m.omitted_abs.add(&Contribution {
                         negative: false,
                         ..t.weight.clone()
                     });
                     if t.effect == t.ref_allele {
-                        homref_shift.add(&Contribution {
+                        m.homref_shift.add(&Contribution {
                             coefficient: Coefficient::Big(to_big(&t.weight).abs() * BigInt::from(2u8)),
                             ..t.weight.clone()
                         });
                     }
-                    omitted.push(OmittedTerm {
+                    m.omitted.push(OmittedTerm {
                         ordinal: t.ordinal,
                         contig: CONTIGS[t.contig as usize - 1].to_owned(),
                         pos: t.pos,
@@ -577,51 +819,153 @@ pub fn place(
             }
             continue;
         };
-        matched += 1;
-        let (_, _, pref, palt) = &panel.lines[line as usize];
-        if base(t.effect) == *palt {
-            add(&mut coef, line, &t.weight, false);
-            sample_alt.entry(line).or_insert(t.dosage);
-            *matched_by.entry("effect_is_panel_alt".into()).or_default() += 1;
+        m.matched += 1;
+        let on = &panel.lines[line as usize];
+        if t.effect == on.alt {
+            m.added.push(Added {
+                line,
+                negate: false,
+                sample_alt: t.dosage,
+                weight: &t.weight,
+            });
+            *m.matched_by.entry("effect_is_panel_alt").or_default() += 1;
         } else {
-            constant.add(&Contribution {
+            m.constant.add(&Contribution {
                 coefficient: Coefficient::Big(to_big(&t.weight).abs() * BigInt::from(2u8)),
                 ..t.weight.clone()
             });
-            let others: Vec<u32> = here
-                .iter()
-                .copied()
-                .filter(|&l| {
-                    let (_, _, r, a) = &panel.lines[l as usize];
-                    r == pref && r.len() == 1 && a.len() == 1
-                })
-                .collect();
-            for &l in &others {
-                add(&mut coef, l, &t.weight, true);
-                let other = if t.effect == t.ref_allele { t.alt } else { t.ref_allele };
-                let dose = if panel.lines[l as usize].3 == base(other) {
-                    2.0 - t.dosage
-                } else {
-                    0.0
-                };
-                sample_alt.entry(l).or_insert(dose);
+            let other = if t.effect == t.ref_allele { t.alt } else { t.ref_allele };
+            let mut others = 0;
+            for &(_, l) in here {
+                let at = &panel.lines[l as usize];
+                if at.reference != on.reference || at.alt == 0 {
+                    continue;
+                }
+                others += 1;
+                m.added.push(Added {
+                    line: l,
+                    negate: true,
+                    sample_alt: if at.alt == other { 2.0 - t.dosage } else { 0.0 },
+                    weight: &t.weight,
+                });
             }
-            let kind = if others.len() > 1 {
+            let kind = if others > 1 {
                 "effect_is_panel_ref_multiallelic"
             } else {
                 "effect_is_panel_ref"
             };
-            *matched_by.entry(kind.into()).or_default() += 1;
+            *m.matched_by.entry(kind).or_default() += 1;
         }
-        if *pref != base(t.ref_allele) {
-            *matched_by
-                .entry("panel_ref_differs_from_grch38_ref".into())
-                .or_default() += 1;
+        if on.reference != t.ref_allele {
+            *m.matched_by.entry("panel_ref_differs_from_grch38_ref").or_default() += 1;
         }
     }
-    coef.retain(|_, (v, _)| !v.is_zero());
-    let mut lines: Vec<(u32, BigInt, i64)> = coef.into_iter().map(|(l, (v, e))| (l, v, e)).collect();
-    lines.sort_unstable_by_key(|(l, _, _)| *l);
+    Ok(m)
+}
+
+/// Place `pack`'s score for the sample among `group` of `panel`. `fill` is the sample's fill result, if any.
+#[allow(clippy::too_many_arguments)]
+pub fn place(
+    pack: &Pack,
+    genotypes: &GenotypeTable,
+    options: &Options,
+    panel: &PlinkPanel,
+    groups: &HashMap<String, String>,
+    column: &str,
+    group: &str,
+    frequencies: Option<&FrequencyTable>,
+    raw_score: &Decimal,
+    sample_fill_sum: &Decimal,
+    regions: &[Region],
+    sex: Option<crate::score::Sex>,
+) -> Result<GroupPlacement> {
+    // The sample's scorable SNV terms.
+    let read = |start: usize| -> Result<Vec<Observed>> {
+        let mut observed = Vec::new();
+        for (i, term) in (start..).zip(pack.terms_from(start).take(TERM_CHUNK)) {
+            let term = term?;
+            let o = crate::score::outcome(&term, genotypes, options)?;
+            let Some(c) = o.contribution else { continue };
+            if term.model != crate::term::Model::Additive {
+                return invalid!(
+                    "{}: term {} is not additive; placement takes additive scores",
+                    pack.header.pgs_id,
+                    i + 1
+                );
+            }
+            let Plan::Snv { key, effect_is_alt } = crate::score::plan(&term, options).0 else {
+                return invalid!(
+                    "{}: term {} is a scorable sequence term; placement takes SNVs",
+                    pack.header.pgs_id,
+                    i + 1
+                );
+            };
+            let (contig, pos, r, a) = unpack_key(key);
+            if sex.is_some_and(|s| s.xy) && contig == 23 && !crate::score::in_par(pos) {
+                return invalid!(
+                    "{}: placing a score with hemizygous chrX terms for an XY sample is not supported yet",
+                    pack.header.pgs_id
+                );
+            }
+            let weight = crate::score::contribution(crate::term::Model::Additive, &term.weights, 1)
+                .ok_or_else(|| Error::Invalid(format!("{}: term {} has no weight", pack.header.pgs_id, i + 1)))?;
+            observed.push(Observed {
+                ordinal: i as u64 + 1,
+                contig,
+                pos,
+                ref_allele: r,
+                alt: a,
+                effect: if effect_is_alt { a } else { r },
+                dosage: o
+                    .expected_effect_dosage
+                    .as_ref()
+                    .map(|d| d.to_python_string().parse::<f64>().expect("validated dosage"))
+                    .unwrap_or_else(|| o.effect_dosage.unwrap_or(0) as f64),
+                weight,
+                contribution: c,
+            });
+        }
+        Ok(observed)
+    };
+    let observed: Vec<Vec<Observed>> = pack
+        .chunk_starts(TERM_CHUNK)?
+        .into_par_iter()
+        .map(|(start, _)| read(start))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<_>>()?;
+    // What each term adds to the coefficients of panel lines, and what matched how.
+    let parts: Vec<Matched<'_>> = observed
+        .par_iter()
+        .map(|terms| match_terms(pack, panel, frequencies, terms))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<_>>()?;
+    let mut all = Matched::default();
+    for part in parts {
+        all.merge(part);
+    }
+    let Matched {
+        mut added,
+        constant,
+        matched_by,
+        absent_fill,
+        absent_actual,
+        omitted_abs,
+        omitted_sample,
+        homref_shift,
+        matched,
+        absent,
+        filled,
+        omitted,
+    } = all;
+    // The sort is stable: the additions to a line stay in term order.
+    added.par_sort_by_key(|a| a.line);
+    let lines: Vec<ScoredLine> = added
+        .par_chunk_by(|a, b| a.line == b.line)
+        .filter_map(ScoredLine::of)
+        .collect();
+    drop(added);
 
     // Scored samples and the reference group.
     let scored: Vec<usize> = (0..panel.samples.len())
@@ -636,103 +980,59 @@ pub fn place(
         return invalid!("no panel sample is in group {group}");
     }
     let n = panel.samples.len();
-    let group_frequency = |line: u32| -> f64 {
-        let (mut alt, mut called) = (0u64, 0u64);
-        for (s, d) in panel.dosages(line).enumerate() {
-            if let (true, Some(d)) = (in_group[s], d) {
-                alt += d as u64;
-                called += 1;
-            }
-        }
-        if called == 0 {
-            f64::NAN
-        } else {
-            alt as f64 / (2 * called) as f64
-        }
-    };
-    // Per-sample sums, exact: lines are grouped by exponent and summed in 128-bit integers per group (a
-    // coefficient too wide for that is summed in arbitrary precision). A missing genotype adds `coef × 2f` in
-    // floating point, reported with `missing_genotypes`.
-    let mut exponents: Vec<i64> = lines.iter().map(|(_, _, e)| *e).collect();
+    let group_mask = GenotypeMask::new(&in_group);
+    // Per-sample sums, exact: lines are grouped by exponent and summed in integers per group (a coefficient too
+    // wide for that is summed in arbitrary precision). A missing genotype adds `coef × 2f` in floating point,
+    // reported with `missing_genotypes`.
+    let mut exponents: Vec<i64> = lines.iter().map(|l| l.exponent).collect();
     exponents.sort_unstable();
     exponents.dedup();
     let bucket = |e: i64| exponents.binary_search(&e).expect("listed");
     let (mut small, mut wide) = (Vec::new(), Vec::new());
-    for (l, v, e) in &lines {
-        match v.to_i128().filter(|x| x.unsigned_abs() < 1 << 100) {
-            Some(x) => small.push((*l, x, bucket(*e))),
-            None => wide.push((*l, v.clone(), *e)),
+    for (i, l) in lines.iter().enumerate() {
+        match l.value.to_i128().filter(|x| x.unsigned_abs() < 1 << 100) {
+            Some(value) => small.push(IntegerLine {
+                index: i,
+                line: l.line,
+                value,
+                bucket: bucket(l.exponent),
+            }),
+            None => wide.push(i),
         }
     }
-    let buckets = exponents.len();
-    type Part = (Vec<i128>, Vec<f64>, Vec<u64>, Vec<(u32, u64, u64)>);
-    let parts: Vec<Part> = small
-        .par_chunks(4096)
-        .map(|chunk| {
-            let (mut acc, mut imp, mut miss) = (vec![0i128; buckets * n], vec![0f64; n], vec![0u64; n]);
-            let mut counts = Vec::with_capacity(chunk.len());
-            for &(line, c, b) in chunk {
-                let (mut group_alt, mut group_called) = (0u64, 0u64);
-                let mut frequency = None;
-                // PLINK codes: 0 two A1 (ALT), 1 missing, 2 one, 3 none.
-                let values = [2 * c, 0, c, 0];
-                let acc = &mut acc[b * n..(b + 1) * n];
-                let start = 3 + line as usize * panel.bytes_per_line;
-                for (i, &byte) in panel.bed[start..start + panel.bytes_per_line].iter().enumerate() {
-                    for k in 0..4 {
-                        let s = 4 * i + k;
-                        if s >= n {
-                            break;
-                        }
-                        let code = ((byte >> (2 * k)) & 3) as usize;
-                        if code == 1 {
-                            let f = *frequency.get_or_insert_with(|| group_frequency(line));
-                            imp[s] += c as f64 * 10f64.powi(exponents[b] as i32) * 2.0 * f;
-                            miss[s] += 1;
-                        } else {
-                            acc[s] += values[code];
-                            if in_group[s] {
-                                group_alt += [2, 0, 1, 0][code];
-                                group_called += 1;
-                            }
-                        }
-                    }
-                }
-                counts.push((line, group_alt, group_called));
-            }
-            (acc, imp, miss, counts)
-        })
+    let parts: Vec<LineSums> = small
+        .par_chunks(LINE_CHUNK)
+        .map(|chunk| sum_lines(panel, chunk, &exponents, &group_mask))
         .collect();
-    let mut acc = vec![0i128; buckets * n];
+    let mut acc = vec![0i128; exponents.len() * n];
     let (mut imputed, mut missing) = (vec![0f64; n], vec![0u64; n]);
-    let mut group_counts: HashMap<u32, (u64, u64)> = HashMap::new();
-    for (a, i, m, counts) in parts {
-        group_counts.extend(counts.into_iter().map(|(l, x, y)| (l, (x, y))));
-        for (x, y) in acc.iter_mut().zip(a) {
+    // Per scored line: the group's ALT alleles and called samples.
+    let mut group_counts = vec![(0u64, 0u64); lines.len()];
+    for (chunk, part) in small.chunks(LINE_CHUNK).zip(parts) {
+        for (l, counts) in chunk.iter().zip(part.group_counts) {
+            group_counts[l.index] = counts;
+        }
+        for (x, y) in acc.iter_mut().zip(part.sums) {
             *x += y;
         }
         for s in 0..n {
-            imputed[s] += i[s];
-            missing[s] += m[s];
+            imputed[s] += part.imputed[s];
+            missing[s] += part.missing[s];
         }
     }
     let mut wide_sums = vec![ExactSum::default(); n];
-    for (line, c, e) in &wide {
-        let (mut group_alt, mut group_called) = (0u64, 0u64);
-        for (s, d) in panel.dosages(*line).enumerate() {
-            if let (true, Some(d)) = (in_group[s], d) {
-                group_alt += d as u64;
-                group_called += 1;
-            }
-        }
-        group_counts.insert(*line, (group_alt, group_called));
-        let mut frequency = None;
+    for &i in &wide {
+        let ScoredLine {
+            line, value, exponent, ..
+        } = &lines[i];
+        let counts = group_mask.alt_and_called(panel.row(*line));
+        group_counts[i] = counts;
+        let f = frequency(counts);
         for (s, d) in panel.dosages(*line).enumerate() {
             match d {
-                Some(d) => wide_sums[s].add(&contribution_of(&decimal_of(&(c * d), *e))),
+                Some(d) => wide_sums[s].add(&contribution_of(&decimal_of(&(value * d), *exponent))),
                 None => {
-                    let f = *frequency.get_or_insert_with(|| group_frequency(*line));
-                    imputed[s] += c.to_f64().unwrap_or(f64::NAN) * 10f64.powi(*e as i32) * 2.0 * f;
+                    imputed[s] += value.to_f64().unwrap_or(f64::NAN) * 10f64.powi(*exponent as i32) * 2.0 * f;
                     missing[s] += 1;
                 }
             }
@@ -777,15 +1077,17 @@ pub fn place(
     let mut total = Vec::new();
     let mut windows: BTreeMap<(u8, u32), (Vec<f64>, u64)> = BTreeMap::new();
     let mut in_regions: Vec<(Vec<f64>, u64)> = vec![(Vec::new(), 0); regions.len()];
-    for (line, v, e) in &lines {
-        let (Some(&x), Some(&(alt, called))) = (sample_alt.get(line), group_counts.get(line)) else {
-            continue;
-        };
-        if called == 0 {
-            continue;
-        }
-        let (contig, pos, _, _) = &panel.lines[*line as usize];
-        let d = to_f64(&decimal_of(v, *e)) * (x - alt as f64 / called as f64);
+    let deviations: Vec<Option<f64>> = lines
+        .par_iter()
+        .zip(&group_counts)
+        .map(|(l, &(alt, called))| {
+            (called > 0)
+                .then(|| to_f64(&decimal_of(&l.value, l.exponent)) * (l.sample_alt - alt as f64 / called as f64))
+        })
+        .collect();
+    for (l, d) in lines.iter().zip(deviations) {
+        let Some(d) = d else { continue };
+        let PanelLine { contig, pos, .. } = &panel.lines[l.line as usize];
         total.push(d);
         let w = windows.entry((*contig, pos / WINDOW)).or_default();
         w.0.push(d);
@@ -799,7 +1101,7 @@ pub fn place(
     }
     let deviation = fsum(total.iter().copied());
     let sign = if deviation >= 0.0 { 1.0 } else { -1.0 };
-    let share = |x: f64| (deviation != 0.0).then(|| x / deviation);
+    let share = |x: f64| (deviation != 0.0).then_some(x / deviation);
     let top_window = windows
         .iter()
         .map(|((c, k), (parts, lines))| (*c, *k, fsum(parts.iter().copied()), *lines))
@@ -849,12 +1151,12 @@ pub fn place(
         absent_fill: absent_fill.finish().to_python_string(),
         absent_filled_sample_contribution: absent_actual.finish().to_python_string(),
         terms: PlacementTerms {
-            observed: observed.len() as u64,
+            observed: observed.iter().map(|terms| terms.len() as u64).sum(),
             matched_in_panel: matched,
             absent_from_panel: absent,
             absent_filled: filled,
             absent_omitted: absent - filled,
-            matched_by,
+            matched_by: matched_by.into_iter().map(|(kind, n)| (kind.to_owned(), n)).collect(),
             panel_lines_scored: lines.len() as u64,
         },
         effect_is_ref_constant: constant.finish().to_python_string(),
@@ -913,6 +1215,126 @@ mod tests {
         assert_eq!(d.mean, 2.5);
         assert!((d.sd - (5.0f64 / 3.0).sqrt()).abs() < 1e-15);
         assert!((d.z.unwrap() - (-0.5 / d.sd)).abs() < 1e-15);
+    }
+
+    /// Deterministic pseudo-random numbers.
+    fn random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state >> 8
+    }
+
+    /// A panel of random genotypes, one missing in ten; `bim` gives its lines.
+    fn random_panel(name: &str, samples: usize, bim: &str) -> PlinkPanel {
+        let dir = std::env::temp_dir().join(format!("pgsum-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        let mut bed = vec![0x6c, 0x1b, 0x01];
+        for _ in bim.lines().filter(|l| !l.trim().is_empty()) {
+            for _ in 0..samples.div_ceil(4) {
+                bed.push((0..4).fold(0u8, |byte, k| {
+                    let code = [0, 2, 3, 3, 2, 0, 3, 2, 3, 1][random(&mut state) as usize % 10];
+                    byte | code << (2 * k)
+                }));
+            }
+        }
+        std::fs::write(dir.join("p.bed"), bed).unwrap();
+        std::fs::write(dir.join("p.bim"), bim).unwrap();
+        let fam: String = (0..samples).map(|s| format!("0 s{s} 0 0 0 -9\n")).collect();
+        std::fs::write(dir.join("p.fam"), fam).unwrap();
+        let panel = PlinkPanel::open(&dir.join("p.bed"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        panel.unwrap()
+    }
+
+    #[test]
+    fn line_sums_equal_one_genotype_at_a_time() {
+        let count = 203u32;
+        let bim: String = (0..count).map(|i| format!("1\tid{i}\t0\t{}\tA\tG\n", i + 1)).collect();
+        for samples in [1, 4, 33, 70] {
+            let panel = random_panel(&format!("sums-{samples}"), samples, &bim);
+            let exponents = [-12i64, -7, -3];
+            let mut state = 77 + samples as u64;
+            let chunk: Vec<IntegerLine> = (0..count)
+                .map(|i| {
+                    // Narrow and wide coefficients on both sides of the 64-bit limit.
+                    let value = match random(&mut state) % 4 {
+                        0 => (1i128 << 49) - 1,
+                        1 => 1i128 << 49,
+                        2 => (random(&mut state) as i128) << 44,
+                        _ => random(&mut state) as i128 % 1_000_000,
+                    };
+                    IntegerLine {
+                        index: i as usize,
+                        line: i,
+                        value: if random(&mut state).is_multiple_of(3) {
+                            value
+                        } else {
+                            -value
+                        },
+                        bucket: random(&mut state) as usize % 3,
+                    }
+                })
+                .collect();
+            let in_group: Vec<bool> = (0..samples).map(|s| s % 3 != 1).collect();
+            let got = sum_lines(&panel, &chunk, &exponents, &GenotypeMask::new(&in_group));
+            let (mut sums, mut imputed, mut missing) =
+                (vec![0i128; 3 * samples], vec![0f64; samples], vec![0u64; samples]);
+            for (l, counts) in chunk.iter().zip(&got.group_counts) {
+                let (mut alt, mut called) = (0u64, 0u64);
+                for (s, d) in panel.dosages(l.line).enumerate() {
+                    if let (true, Some(d)) = (in_group[s], d) {
+                        alt += d as u64;
+                        called += 1;
+                    }
+                }
+                assert_eq!(*counts, (alt, called));
+                for (s, d) in panel.dosages(l.line).enumerate() {
+                    match d {
+                        Some(d) => sums[l.bucket * samples + s] += l.value * d as i128,
+                        None => {
+                            imputed[s] += l.value as f64
+                                * 10f64.powi(exponents[l.bucket] as i32)
+                                * 2.0
+                                * frequency((alt, called));
+                            missing[s] += 1;
+                        }
+                    }
+                }
+            }
+            assert!(missing.iter().sum::<u64>() > 0);
+            assert_eq!((got.sums, got.missing), (sums, missing));
+            // The same additions in the same order: equal to the last bit (NaN where no group sample is called).
+            assert_eq!(
+                got.imputed.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                imputed.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn panel_lines_are_found_in_any_order() {
+        // Repeated positions, a gap, a long allele and lines out of position order.
+        let bim = "1\ta\t0\t5\tA\tG\n2\tb\t0\t9\tC\tT\n\n1\tc\t0\t7\tAC\tG\n1\td\t0\t5\tT\tG\nPAR1\te\t0\t9\tC\tT\n";
+        let panel = random_panel("index", 5, bim);
+        let find = |contig, pos, hint: &mut usize| -> Vec<u32> {
+            panel.lines_at(contig, pos, hint).iter().map(|(_, l)| *l).collect()
+        };
+        let mut hint = 0;
+        for (contig, pos, lines) in [
+            (1, 5, vec![0, 3]),
+            (1, 5, vec![0, 3]),
+            (1, 6, vec![]),
+            (23, 9, vec![4]),
+            (24, 1, vec![]),
+            (1, 7, vec![2]),
+            (2, 9, vec![1]),
+            (1, 1, vec![]),
+        ] {
+            assert_eq!(find(contig, pos, &mut hint), lines, "{contig}:{pos}");
+        }
+        assert_eq!((panel.lines[2].reference, panel.lines[2].alt), (b'G', 0));
     }
 
     #[test]

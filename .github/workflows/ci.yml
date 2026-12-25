@@ -15,7 +15,7 @@ jobs:
             rust: stable
           - os: ubuntu-latest
             rust: 1.88.0
-          - os: macos-14
+          - os: macos-15
             rust: stable
     runs-on: ${{ matrix.os }}
     steps:

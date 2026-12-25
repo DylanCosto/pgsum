@@ -26,7 +26,7 @@ use crate::{Error, Result, invalid};
 
 /// One gVCF record: its fields, INFO flags as `true`, sample fields as strings, `END` from INFO or the REF
 /// length, whether it is a reference block, and the digest of the line with its newline.
-fn record_value(line: &str, refcall_defined: bool, caller_version: Option<&str>) -> Result<Value> {
+pub(crate) fn record_value(line: &str, refcall_defined: bool, caller_version: Option<&str>) -> Result<Value> {
     let fields: Vec<&str> = line.split('\t').collect();
     let [chrom, position, id, r, alt, qual, filters, info, fmt, sample] = fields[..] else {
         return invalid!("record does not have ten fields");
@@ -101,7 +101,7 @@ fn number(v: Option<&Value>) -> Option<f64> {
 
 /// The call for a resolved SNV term from its records, or the bare state when a record fails its FORMAT/FT or a
 /// reference block's anchor base differs from the reference. `policy` is written into the call.
-fn call_value(
+pub(crate) fn call_value(
     records: &[Value],
     contig: &str,
     pos: u64,
