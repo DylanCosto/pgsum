@@ -1,7 +1,34 @@
+# pgsum 0.7.0
+
+Scoring, panel placement and evidence batches are faster and use less memory. Output files are byte for byte
+those of 0.6.0, and so are the file formats.
+
+- `score` ends as soon as its files are written. It used to free the frequency table record by record first.
+- The frequency table takes less memory: a decoded block keeps its uncompressed bytes instead of three texts per
+  record. Every record is still checked when its block is decoded, and a block's record count is now bounded by
+  its bytes.
+- Placement reads the panel index and matches terms in parallel, and sums four panel lines at a time.
+- New `rows --runs`: one process builds the evidence batches of many models, with threads sharing the genotype
+  table. The one-model builder stays the reference, and a test compares the two.
+- Library users: `Record` now borrows its texts, and `FrequencyTable::at` returns records by value.
+- Release binaries for macOS are built on macOS 15.
+
+Measured on one genome with 4 processors, with all 476 output files byte-equal. "Before" already has the faster
+placement:
+
+| | Before | After |
+|---|---|---|
+| Time from the last line of output to exit | 6.7 s | 0.04 s |
+| Peak memory, scoring | 10.6 GiB | 4.0 GiB |
+| Peak memory, placement | 17.4 GiB | 12.2 GiB |
+
+Placing one score of 6.35 million terms on a panel of 6.8 million lines with 4 threads took 38.8 s before and
+16.6 to 22.0 s after.
+
 # pgsum 0.6.0
 
-- pgsum rows: GenomeOS per-term PGS evidence batches (rows, batch digests, checkpoint deltas), byte for
-  byte what GenomeOS's Python builder writes. A source line with any non-ASCII byte exits with status 3.
+- pgsum rows: per-term PGS evidence batches (rows, batch digests, checkpoint deltas), byte for
+  byte what the reference Python builder writes. A source line with any non-ASCII byte exits with status 3.
 - pgsum evidence: same output, about 40% faster. The allocator is now mimalloc.
 - compare: pgsum partial scores against PLINK 2 sums and pgsc_calc `SUM` outputs, with exact decimal
   differences and tolerances.
@@ -14,11 +41,11 @@
 - Formats: score JSON v4 (consumers of v2 see "Score JSON migration" below), genotype files v5 (v1-v4 still
   read), cohort extraction v3.
 
-## GenomeOS evidence batches (`rows`)
+## Evidence batches (`rows`)
 
-`pgsum rows <pack> --genotypes <table> --reference <FASTA> --catalog <dir> --task <json|->` builds GenomeOS's
+`pgsum rows <pack> --genotypes <table> --reference <FASTA> --catalog <dir> --task <json|->` builds the
 batch documents of per-term PGS evidence: pgsum's evidence rows merged with each term's source row, description
-and orientation from GenomeOS's catalog pack, each batch digested and reduced to an exact checkpoint delta. It
+and orientation from the catalog pack, each batch digested and reduced to an exact checkpoint delta. It
 writes one JSON line per batch. Canonical JSON follows Python's, including its float repr, and decimals follow
 `decimal.Decimal` exactly. Python's text rules differ from ASCII ones only for non-ASCII text, so a source line
 with any non-ASCII byte exits with status 3 and the caller builds that batch in Python. On HG002, 354 sample

@@ -2,7 +2,7 @@
 
 Polygenic score calculation from gVCFs, with exact observed scores and optional population-frequency filling.
 
-**Status: early development; latest tagged release v0.6.0.** The full pipeline works; genotype calls are
+**Status: early development; latest tagged release v0.7.0.** The full pipeline works; genotype calls are
 validated against GIAB truth sets on seven genomes, reference blocks on four of them (see [Validation](#validation)).
 
 ## What's different
@@ -103,7 +103,7 @@ pgsum inspect packs/PGS000001.pgsp [--header] [--genotypes sample.pgsg]
 # --term-positions; see DESIGN.md).
 pgsum evidence packs/PGS000001.pgsp --genotypes sample.pgsg --reference GRCh38.fa
 
-# GenomeOS evidence batches (rows, digests, checkpoint deltas) for one model; see DESIGN.md.
+# Evidence batches (rows, digests, checkpoint deltas) for one model; see DESIGN.md.
 pgsum rows packs/PGS000001.pgsp --genotypes sample.pgsg --reference GRCh38.fa --catalog catalog/PGS000001 --task task.json
 
 # The same batches for many models in one run, sharing the table between threads.
