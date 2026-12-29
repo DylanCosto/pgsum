@@ -273,9 +273,9 @@ enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
-    /// Build GenomeOS PGS evidence batches (rows, batch digests and checkpoint deltas) for one model: the
-    /// `evidence` rows merged with the terms of a GenomeOS catalog pack. One JSON line per batch on stdout. A
-    /// source line GenomeOS's text rules may read differently (non-ASCII) exits with status 3.
+    /// Build PGS evidence batches (rows, batch digests and checkpoint deltas) for one model: the
+    /// `evidence` rows merged with the terms of a catalog pack. One JSON line per batch on stdout. A
+    /// source line Python's text rules may read differently (non-ASCII) exits with status 3.
     Rows {
         #[arg(required_unless_present = "runs", conflicts_with = "runs")]
         pack: Option<PathBuf>,
